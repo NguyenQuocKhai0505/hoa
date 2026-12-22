@@ -5,27 +5,42 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Bó hoa tặng em</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Dancing+Script:wght@600&display=swap&subset=vietnamese" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- Dancing Script & Lora đều hỗ trợ đầy đủ tiếng Việt -->
+<link href="https://fonts.googleapis.com/css2?family=Dancing+Script:wght@700&family=Lora:ital,wght@1,500&display=swap" rel="stylesheet">
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
   canvas { display: block; }
   #caption {
-    position: fixed; left: 0; right: 0; bottom: 7%;
-    text-align: center; pointer-events: none;
-    font-family: 'Dancing Script', cursive;
-    font-size: clamp(26px, 5vw, 54px);
-    color: #ffe3f1; opacity: 0; transition: opacity 2.5s ease;
+    position: fixed; left: 0; right: 0; bottom: 5%;
+    text-align: center; pointer-events: none; padding: 0 16px;
+    opacity: 0; transition: opacity 2.5s ease;
+  }
+  #title {
+    font-family: 'Dancing Script', 'Segoe UI', Arial, 'Segoe UI Emoji', 'Apple Color Emoji', sans-serif;
+    font-weight: 700;
+    font-size: clamp(30px, 6vw, 64px); line-height: 1.1;
+    color: #ffe3f1;
     text-shadow: 0 0 10px #ff6eb4, 0 0 28px #ff2d8a, 0 0 60px #ff2d8a;
+  }
+  #wish {
+    margin-top: 10px; min-height: 3.2em;
+    font-family: 'Lora', 'Segoe UI', Arial, 'Segoe UI Emoji', 'Apple Color Emoji', sans-serif;
+    font-style: italic; font-weight: 500;
+    font-size: clamp(15px, 2.2vw, 21px); line-height: 1.6;
+    color: #fff4fa; max-width: 760px; margin-left: auto; margin-right: auto;
+    text-shadow: 0 0 8px rgba(255, 90, 170, .8);
+    transition: opacity 1.2s ease;
   }
   #hint {
     position: fixed; top: 12px; left: 0; right: 0; text-align: center;
-    font: 13px system-ui, sans-serif; color: rgba(255,255,255,.4); pointer-events: none;
+    font: 13px 'Segoe UI', Arial, sans-serif; color: rgba(255,255,255,.4); pointer-events: none;
   }
 </style>
 </head>
 <body>
 <div id="hint">Kéo để xoay · Cuộn để phóng to · Nhấp đúp để xem lại từ đầu</div>
-<div id="caption"></div>
+<div id="caption"><div id="title"></div><div id="wish"></div></div>
 
 <script type="importmap">
 { "imports": {
@@ -44,13 +59,31 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
 /* ============ CẤU HÌNH – sửa ở đây ============ */
 const CONFIG = {
-  message: 'Tặng em một bó hoa 💐',
+  message: 'Happy Birthday Mỹ Tiên 🎂',
+  // các lời chúc hiện lần lượt bên dưới
+  wishes: [
+    'Chúc Mỹ Tiên tuổi mới luôn rạng rỡ như những bông hoa này 🌸',
+    'Mong mọi điều tốt đẹp nhất sẽ luôn tìm đến bên Tiên — bình an, vui vẻ và thật nhiều yêu thương 💖',
+    'Chúc Tiên luôn mạnh khỏe, thành công với mọi dự định, và giữ mãi nụ cười thật xinh ✨',
+    'Cảm ơn Tiên vì đã xuất hiện và làm thế giới này dịu dàng hơn. Sinh nhật thật hạnh phúc nhé! 🎉',
+  ],
   butterflies: 4,        // số con bướm
   rotateSpeed: 0.22,     // tốc độ xoay bó hoa
   flowerCount: 15,       // số bông hoa
   bloom: 0.55,           // độ phát sáng
 };
-document.getElementById('caption').textContent = CONFIG.message;
+document.getElementById('title').textContent = CONFIG.message;
+const wishEl = document.getElementById('wish');
+let wishIdx = 0;
+wishEl.textContent = CONFIG.wishes[0];
+setInterval(() => { // đổi lời chúc mỗi 6 giây, mờ dần rồi hiện lại
+  wishEl.style.opacity = 0;
+  setTimeout(() => {
+    wishIdx = (wishIdx + 1) % CONFIG.wishes.length;
+    wishEl.textContent = CONFIG.wishes[wishIdx];
+    wishEl.style.opacity = 1;
+  }, 1200);
+}, 6000);
 
 /* ============ Tiện ích ============ */
 const TAU = Math.PI * 2;
@@ -496,10 +529,10 @@ function director(dt, T) {
   if (T > dir.until) nextShot(T);
   switch (dir.shot) {
     case 'intro':
-      desiredPos.set(0, 0.4, fitDist(15 - 3.5 * smooth(0, 12, T))); desiredTarget.set(0, 0.1, 0);
+      desiredPos.set(0, 0.4, fitDist(15 - 3.5 * smooth(0, 12, T))); desiredTarget.set(0, -0.8, 0);
       rotTarget = CONFIG.rotateSpeed; apTarget = 0.03; break;
     case 'overview':
-      desiredPos.set(0, 0.6, fitDist(11.5)); desiredTarget.set(0, 0.1, 0);
+      desiredPos.set(0, 0.6, fitDist(12)); desiredTarget.set(0, -0.8, 0);
       rotTarget = CONFIG.rotateSpeed; apTarget = 0.035; break;
     case 'high':
       desiredPos.set(0, 5, fitDist(8.5)); desiredTarget.set(0, 0.6, 0);
@@ -528,6 +561,10 @@ function director(dt, T) {
 
 /* ============ Vòng lặp ============ */
 const caption = document.getElementById('caption');
+// chỉ hiện chữ khi font đã tải xong để không bị nháy font / lẫn font
+let fontsReady = false;
+document.fonts.ready.then(() => { fontsReady = true; });
+setTimeout(() => { fontsReady = true; }, 4000); // dự phòng nếu mạng chậm
 const clock = new THREE.Clock();
 let t0 = 0;
 function restart() {
@@ -577,7 +614,7 @@ function animate() {
     m.uniforms.uTime.value = T; m.uniforms.uFocus.value = focus; m.uniforms.uAperture.value = aperture;
   });
   glowMat.uniforms.uTime.value = T;
-  if (T > 11) caption.style.opacity = 1;
+  if (T > 11 && fontsReady) caption.style.opacity = 1;
 
   controls.update();
   composer.render();
