@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bó hoa tặng em</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Dancing+Script:wght@600&display=swap&subset=vietnamese" rel="stylesheet">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; }
+  #caption {
+    position: fixed; left: 0; right: 0; bottom: 7%;
+    text-align: center; pointer-events: none;
+    font-family: 'Dancing Script', cursive;
+    font-size: clamp(26px, 5vw, 54px);
+    color: #ffe3f1; opacity: 0; transition: opacity 2.5s ease;
+    text-shadow: 0 0 10px #ff6eb4, 0 0 28px #ff2d8a, 0 0 60px #ff2d8a;
+  }
+  #hint {
+    position: fixed; top: 12px; left: 0; right: 0; text-align: center;
+    font: 13px system-ui, sans-serif; color: rgba(255,255,255,.4); pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="hint">Kéo để xoay · Cuộn để phóng to · Nhấp đúp để xem lại từ đầu</div>
+<div id="caption"></div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+/* ============ CẤU HÌNH – sửa ở đây ============ */
+const CONFIG = {
+  message: 'Tặng em một bó hoa 💐',
+  butterflies: 4,        // số con bướm
+  rotateSpeed: 0.22,     // tốc độ xoay bó hoa
+  flowerCount: 15,       // số bông hoa
+  bloom: 0.55,           // độ phát sáng
+};
+document.getElementById('caption').textContent = CONFIG.message;
+
+/* ============ Tiện ích ============ */
+const TAU = Math.PI * 2;
+let seed = 20261223;
+const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const rr = (a, b) => a + (b - a) * rand();
+const fract = x => x - Math.floor(x);
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const mix = (c1, c2, t) => [c1[0] + (c2[0] - c1[0]) * t, c1[1] + (c2[1] - c1[1]) * t, c1[2] + (c2[2] - c1[2]) * t];
+const scale = (c, s) => [c[0] * s, c[1] * s, c[2] * s];
+const V3 = THREE.Vector3;
+const LIGHT = new V3(0.35, 0.55, 0.75).normalize();
+
+/* ============ Renderer / Scene ============ */
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.05, 200);
+camera.position.set(0, 0.4, 15);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.minDistance = 1.5;
+controls.maxDistance = 35;
+controls.target.set(0, 0.1, 0);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), CONFIG.bloom, 0.5, 0.55);
+composer.addPass(bloomPass);
+composer.addPass(new OutputPass());
+
+/* ============ Shader hạt có lấy nét (depth of field) ============ */
+const dofVertexCommon = /* glsl */`
+  uniform float uTime, uProj, uFocus, uAperture, uPR;
+  varying vec3 vColor; varying float vAlpha; varying float vRand;
+  void dof(vec3 p, float aSize, float appear, vec3 col, float rnd){
+    vec4 mv = modelViewMatrix * vec4(p, 1.0);
+    float dist = max(-mv.z, 0.05);
+    float base = aSize * 0.03 * uProj / dist;                          // kích thước khi rõ nét
+    float blur = min(uAperture * uProj * abs(dist - uFocus) / (dist * uFocus), 30.0 * uPR); // vòng nhòe
+    float size = base + blur;
+    gl_PointSize = max(size, 1.0);
+    vAlpha = clamp((base * base) / (size * size), 0.03, 1.0) * appear;  // nhòe -> mờ đi
+    vColor = col; vRand = rnd;
+    gl_Position = projectionMatrix * mv;
+  }
+`;
+const dofFragment = /* glsl */`
+  varying vec3 vColor; varying float vAlpha; varying float vRand;
+  float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+  void main(){
+    float d = length(gl_PointCoord - 0.5);
+    if (d > 0.5) discard;
+    // "stochastic transparency": hạt nhòe bị bỏ ngẫu nhiên -> hiệu ứng bokeh lấm tấm
+    if (vAlpha < 0.01 || hash(gl_FragCoord.xy + vRand * 97.0) > vAlpha) discard;
+    gl_FragColor = vec4(pow(vColor, vec3(2.2)), 1.0);
+  }
+`;
+const commonUniforms = () => ({
+  uTime: { value: 0 }, uProj: { value: 1000 }, uFocus: { value: 11 },
+  uAperture: { value: 0.04 }, uPR: { value: renderer.getPixelRatio() },
+});
+const allDofMaterials = [];
+
+/* ============ BÓ HOA ============ */
+const P = [], S = [], C = [], D = [], Z = [], R = [];
+function add(p, col, delay, size = 1) {
+  P.push(p.x, p.y, p.z);
+  // vị trí xuất phát: bụi sáng rải rác xung quanh
+  const u = rand() * 2 - 1, th = rand() * TAU, rad = rr(5, 12), s = Math.sqrt(1 - u * u);
+  S.push(rad * s * Math.cos(th), rad * u * 0.7 - 1, rad * s * Math.sin(th));
+  C.push(col[0], col[1], col[2]); D.push(delay); Z.push(size); R.push(rand());
+}
+function basis(n) {
+  const up = Math.abs(n.y) < 0.95 ? new V3(0, 1, 0) : new V3(1, 0, 0);
+  const t1 = new V3().crossVectors(up, n).normalize();
+  const t2 = new V3().crossVectors(n, t1);
+  return [t1, t2];
+}
+const place = (c, n, t1, t2, u, v, w) => new V3().copy(c).addScaledVector(t1, u).addScaledVector(t2, v).addScaledVector(n, w);
+
+// ---- Giấy gói hình nón ----
+const WAIST = -1.75, BOTTOM = -3.1;
+const PINK = [0.95, 0.5, 0.7];
+function wrapping() {
+  let count = 0;
+  while (count < 26000) {
+    const ph = rand() * TAU;
+    const yt = 0.95 + 0.55 * (1 - Math.cos(ph)) / 2 + 0.1 * Math.sin(5 * ph) + 0.04 * Math.sin(13 * ph);
+    const y = rr(BOTTOM, yt);
+    let r, t, slope;
+    if (y < WAIST) {
+      t = (WAIST - y) / (WAIST - BOTTOM);
+      r = 0.27 + 0.33 * Math.pow(t, 0.8) + 0.04 * Math.sin(9 * ph) * t; slope = -0.3;
+    } else {
+      t = (y - WAIST) / (yt - WAIST);
+      r = 0.27 + 1.9 * t + 0.35 * Math.pow(Math.max(0, (t - 0.8) / 0.2), 2); slope = -0.6;
+    }
+    r *= 1 + 0.025 * Math.sin(16 * ph + y * 2);
+    if (rand() > r / 2.7) continue;
+    count++;
+    const p = new V3(Math.sin(ph) * r, y, Math.cos(ph) * r);
+    const n = new V3(Math.sin(ph), slope, Math.cos(ph)).normalize();
+    const shade = 0.55 + 0.45 * Math.max(0, n.dot(LIGHT));
+    // họa tiết lưới đan chéo như giấy lưới
+    const g1 = fract(ph / TAU * 56 + y * 1.4), g2 = fract(ph / TAU * 56 - y * 1.4);
+    let col = (g1 < 0.2 || g2 < 0.2) ? mix(PINK, [1, 0.92, 0.96], 0.5) : scale(PINK, 0.82);
+    if (yt - y < 0.06 || y - BOTTOM < 0.04) col = [1, 0.9, 0.95];
+    col = scale(col, shade);
+    const delay = 0.3 + (y - BOTTOM) / 4.6 * 2.3 + rand() * 0.3;
+    add(p, col, delay, 1);
+    if (y > WAIST && t > 0.72) { // lớp giấy bên trong
+      add(new V3(Math.sin(ph) * r * 0.96, y - 0.02, Math.cos(ph) * r * 0.96), scale([1, 0.75, 0.86], shade * 0.9), delay + 0.1, 1);
+    }
+  }
+}
+
+// ---- Nơ ruy băng ----
+function bow() {
+  const CREAM = [1, 0.92, 0.86];
+  const K = new V3(0, WAIST, 0.3);
+  const d0 = 2.5;
+  for (let i = 0; i < 1400; i++) { // vòng buộc
+    const a = rand() * TAU, y = WAIST + rr(-0.09, 0.09);
+    add(new V3(Math.sin(a) * 0.3, y, Math.cos(a) * 0.3), scale(CREAM, 0.7 + 0.3 * Math.max(0, Math.cos(a))), d0 + rand() * 0.5, 0.9);
+  }
+  for (const s of [-1, 1]) {
+    for (let i = 0; i < 1300; i++) { // 2 quai nơ
+      const a = rand() * TAU, w = rr(-0.08, 0.08);
+      const c = new V3(s * 0.34 * (1 - Math.cos(a)), 0.17 * Math.sin(a) + 0.05 * (1 - Math.cos(a)), 0.06 * (1 - Math.cos(a)) + w);
+      const edge = Math.abs(w) > 0.065 ? 1.1 : 0.75 + 0.25 * Math.sin(a);
+      add(c.add(K), scale(CREAM, edge), d0 + 0.4 + rand() * 0.6, 0.9);
+    }
+    for (let i = 0; i < 900; i++) { // 2 đuôi nơ
+      const t = rand(), w = rr(-0.07, 0.07);
+      const c = new V3(s * (0.1 + 0.28 * t) + 0.04 * Math.sin(t * 7) + w * 0.9, -0.95 * t, 0.06 + 0.1 * t + w * 0.3);
+      add(c.add(K), scale(CREAM, 0.7 + 0.3 * Math.cos(t * 9)), d0 + 0.6 + t * 0.6, 0.9);
+    }
+  }
+  for (let i = 0; i < 250; i++) { // nút thắt
+    const v = new V3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize().multiplyScalar(0.08);
+    add(v.add(K).add(new V3(0, 0, 0.03)), CREAM, d0 + 0.5, 0.9);
+  }
+}
+
+// ---- Hoa hồng ----
+function rose(c, n, Rr, col, d0) {
+  const [t1, t2] = basis(n); const rot0 = rand();
+  for (let i = 0; i < 2600; i++) {
+    const r = Math.sqrt(rand()), th = rand() * TAU;
+    const p = fract(th / TAU * 5 + r * 2.3 + rot0);       // cánh hoa xoắn ốc
+    const rad = r * Rr * (0.9 + 0.1 * Math.sin(p * Math.PI));
+    const w = Rr * 0.55 * (1 - r * r) + Rr * 0.14 * p * p * p * r;
+    let shade = 0.42 + 0.58 * Math.pow(p, 0.7);
+    if (r < 0.5 && fract(r * 5 - th / TAU) < 0.12) shade *= 0.55;
+    let cc = scale(col, shade);
+    if (p > 0.92) cc = mix(cc, [1, 0.96, 0.95], 0.55 * r + 0.1);   // mép cánh sáng
+    if (r > 0.97) cc = mix(cc, [1, 1, 1], 0.4);
+    add(place(c, n, t1, t2, Math.cos(th) * rad, Math.sin(th) * rad, w), cc, d0 + r * 0.9 + rand() * 0.25, 0.9);
+  }
+}
+
+// ---- Hoa ly ----
+function lily(c, n, L, d0) {
+  const [t1, t2] = basis(n); const a0 = rand() * TAU;
+  const MAG = [0.93, 0.2, 0.55], EDGE = [1, 0.88, 0.94], YEL = [0.9, 0.92, 0.4];
+  for (let i = 0; i < 3000; i++) {
+    const k = Math.floor(rand() * 6), a = a0 + k * TAU / 6;
+    const t = Math.pow(rand(), 0.85), s = rand() * 2 - 1;
+    const width = L * 0.25 * Math.pow(Math.sin(Math.PI * t), 0.7) * (1 - 0.35 * t) * (k % 2 ? 1 : 0.85);
+    const radial = 0.06 * L + t * L, lat = s * width;
+    const w = L * (0.45 * t - 0.55 * t * t) + 0.06 * L * s * s + (k % 2 ? 0.02 : 0);
+    const u = Math.cos(a) * radial - Math.sin(a) * lat, v = Math.sin(a) * radial + Math.cos(a) * lat;
+    let col = mix(MAG, EDGE, smooth(0.55, 1, Math.abs(s)));
+    if (Math.abs(s) < 0.07) col = mix(col, [1, 0.65, 0.85], 0.6);
+    col = mix(col, YEL, 1 - smooth(0.05, 0.22, t));
+    if (t > 0.15 && t < 0.55 && Math.abs(s) < 0.6 && rand() < 0.05) col = [0.55, 0.05, 0.22];
+    add(place(c, n, t1, t2, u, v, w), scale(col, 0.8 + 0.2 * (1 - t)), d0 + t * 0.9 + rand() * 0.2, 0.9);
+  }
+  for (let j = 0; j < 6; j++) { // nhị hoa
+    const a = a0 + j * TAU / 6 + TAU / 12;
+    for (let i = 0; i < 35; i++) {
+      const t = i / 35;
+      add(place(c, n, t1, t2, Math.cos(a) * t * 0.42 * L, Math.sin(a) * t * 0.42 * L, 0.3 * L * t - 0.1 * L * t * t), [0.85, 0.95, 0.7], d0 + 0.8, 0.6);
+    }
+    const tip = [Math.cos(a) * 0.42 * L, Math.sin(a) * 0.42 * L, 0.2 * L];
+    for (let i = 0; i < 40; i++) {
+      add(place(c, n, t1, t2, tip[0] + rr(-1, 1) * 0.035 * L, tip[1] + rr(-1, 1) * 0.035 * L, tip[2] + rr(-1, 1) * 0.02 * L), [1, 0.5, 0.12], d0 + 0.9, 0.8);
+    }
+  }
+}
+
+// ---- Lá & nền xanh ----
+const O = new V3(0, 1.25, 0);
+function greenery() {
+  for (let i = 0; i < 5000; i++) {
+    const d = new V3(rand() * 2 - 1, rand() * 2 - 1, rand() * 2 - 1).normalize();
+    if (d.y < -0.3) { i--; continue; }
+    const g = rr(0.6, 1);
+    add(O.clone().addScaledVector(d, 1.7 * rr(0.9, 1)), [0.12 * g, 0.42 * g, 0.18 * g], 2.9 + rand() * 0.8, 1);
+  }
+  for (let i = 0; i < 11; i++) {
+    const ang = i / 11 * TAU + rr(-0.2, 0.2);
+    const dir = new V3(Math.cos(ang), rr(0, 0.35), Math.sin(ang)).normalize();
+    const base = O.clone().addScaledVector(dir, 1.5);
+    const axis = dir.clone().add(new V3(0, 0.25, 0)).normalize();
+    const side = new V3().crossVectors(axis, new V3(0, 1, 0)).normalize();
+    const nrm = new V3().crossVectors(side, axis);
+    for (let j = 0; j < 500; j++) {
+      const t = rand(), s = rand() * 2 - 1;
+      const w = 0.28 * Math.sin(Math.PI * Math.pow(t, 0.7));
+      const p = base.clone().addScaledVector(axis, t * 1.0).addScaledVector(side, s * w).addScaledVector(nrm, 0.1 * s * s - 0.15 * t * t);
+      const col = Math.abs(s) < 0.08 ? [0.5, 0.8, 0.45] : scale([0.2, 0.58, 0.26], 0.7 + 0.3 * Math.abs(s));
+      add(p, col, 3.2 + t * 0.8, 1);
+    }
+  }
+}
+
+// ---- Ghép bó hoa ----
+const flowers = [];
+wrapping(); bow(); greenery();
+{
+  const n = CONFIG.flowerCount;
+  const types = [];
+  for (let i = 0; i < n; i++) types.push(['lily', 'roseP', 'roseY'][i % 3]);
+  for (let i = types.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [types[i], types[j]] = [types[j], types[i]]; }
+  const order = [...Array(n).keys()].sort(() => rand() - 0.5);
+  const maxPolar = 75 * Math.PI / 180, golden = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < n; i++) {
+    const y = 1 - (i + 0.5) / n * (1 - Math.cos(maxPolar)), th = i * golden;
+    const dir = new V3(Math.sqrt(1 - y * y) * Math.cos(th), y, Math.sqrt(1 - y * y) * Math.sin(th)).normalize();
+    const delay = 3.6 + order[i] * 0.35;
+    const c = O.clone().addScaledVector(dir, 1.85);
+    if (types[i] === 'lily') lily(c.addScaledVector(dir, 0.15), dir, 0.85, delay);
+    else rose(c, dir, 0.55, types[i] === 'roseP' ? [0.88, 0.4, 0.48] : [0.86, 0.78, 0.48], delay);
+    flowers.push({ c: c.clone(), n: dir.clone() });
+  }
+}
+
+const bouquetGeo = new THREE.BufferGeometry();
+bouquetGeo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+bouquetGeo.setAttribute('aStart', new THREE.Float32BufferAttribute(S, 3));
+bouquetGeo.setAttribute('aColor', new THREE.Float32BufferAttribute(C, 3));
+bouquetGeo.setAttribute('aDelay', new THREE.Float32BufferAttribute(D, 1));
+bouquetGeo.setAttribute('aSize', new THREE.Float32BufferAttribute(Z, 1));
+bouquetGeo.setAttribute('aRand', new THREE.Float32BufferAttribute(R, 1));
+
+const bouquetMat = new THREE.ShaderMaterial({
+  uniforms: commonUniforms(),
+  vertexShader: dofVertexCommon + /* glsl */`
+    attribute vec3 aStart, aColor; attribute float aDelay, aSize, aRand;
+    mat2 rot(float a){ float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+    void main(){
+      float t = clamp((uTime - aDelay) / 1.8, 0.0, 1.0);
+      float e = 1.0 - pow(1.0 - t, 3.0);
+      vec3 p = mix(aStart, position, e);
+      p.xz = rot((1.0 - e) * (2.5 + aRand * 2.0)) * p.xz;     // bay xoáy vào
+      p += 0.006 * vec3(sin(uTime * 1.7 + aRand * 40.0), cos(uTime * 1.3 + aRand * 30.0), sin(uTime * 1.1 + aRand * 20.0));
+      float tw = 0.92 + 0.12 * sin(uTime * 3.0 + aRand * 60.0);
+      vec3 col = aColor * tw + vec3(1.0, 0.8, 0.9) * (1.0 - e) * 0.7; // sáng hơn khi đang bay
+      float appear = t <= 0.0 ? 0.0 : smoothstep(0.0, 0.15, t);
+      dof(p, aSize, appear, col, aRand);
+    }`,
+  fragmentShader: dofFragment,
+});
+allDofMaterials.push(bouquetMat);
+const bouquet = new THREE.Group();
+bouquet.add(new THREE.Points(bouquetGeo, bouquetMat));
+scene.add(bouquet);
+
+/* ============ BƯỚM ============ */
+function butterflyGeometry(tint) {
+  const pos = [], start = [], col = [], size = [], rnd = [];
+  const push = (x, y, z, c, sz) => {
+    pos.push(x, y, z);
+    const v = new V3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize().multiplyScalar(rr(0.5, 3));
+    start.push(v.x, v.y, v.z); col.push(...c); size.push(sz); rnd.push(rand());
+  };
+  const al = 0.5, ca = Math.cos(al), sa = Math.sin(al);
+  for (const s of [-1, 1]) {
+    let n = 0;
+    while (n < 1700) {
+      const x = rand() * 0.62, z = rr(-0.42, 0.42);
+      const fx = x - 0.27, fz = z - 0.1;
+      const ex = (fx * ca + fz * sa) / 0.32, ez = (-fx * sa + fz * ca) / 0.18;
+      const hx = (x - 0.2) / 0.21, hz = (z + 0.17) / 0.19;
+      const e1 = ex * ex + ez * ez, e2 = hx * hx + hz * hz;
+      if ((e1 > 1 && e2 > 1) || x < 0.025) continue;
+      n++;
+      const e = Math.min(e1, e2), dr = Math.min(1, Math.hypot(x, z) / 0.6);
+      let c = mix([0.6, 0.95, 1.0], tint, dr);
+      if (fract(Math.atan2(z, x) * 7 / Math.PI) < 0.07 && e < 0.7) c = scale(c, 0.55); // gân cánh
+      if (e > 0.72) c = rand() < 0.18 ? [1, 1, 1] : [0.05, 0.2, 0.6];                    // viền cánh
+      push(s * x, 0, z, c, 0.7);
+    }
+  }
+  for (let i = 0; i < 160; i++) push(rr(-0.02, 0.02), rr(-0.02, 0.02), rr(-0.28, 0.22), [0.55, 0.75, 1], 0.8);
+  for (const s of [-1, 1]) for (let i = 0; i < 30; i++) { const t = i / 30; push(s * 0.09 * t, 0.06 * t, 0.22 + 0.2 * t, [0.6, 0.85, 1], 0.5); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aStart', new THREE.Float32BufferAttribute(start, 3));
+  g.setAttribute('aColor', new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute('aSize', new THREE.Float32BufferAttribute(size, 1));
+  g.setAttribute('aRand', new THREE.Float32BufferAttribute(rnd, 1));
+  return g;
+}
+const butterflyVertex = dofVertexCommon + /* glsl */`
+  uniform float uFlap, uAppear;
+  attribute vec3 aStart, aColor; attribute float aSize, aRand;
+  void main(){
+    float ax = abs(position.x);
+    vec3 p = vec3(sign(position.x) * ax * cos(uFlap), position.y + ax * sin(uFlap), position.z); // vỗ cánh
+    float e = smoothstep(aRand * 0.4, aRand * 0.4 + 0.6, uAppear);
+    p += aStart * (1.0 - e);
+    dof(p, aSize, smoothstep(0.0, 0.3, e), aColor * (1.0 + (1.0 - e)), aRand);
+  }`;
+
+const butterflies = [];
+for (let i = 0; i < CONFIG.butterflies; i++) {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { ...commonUniforms(), uFlap: { value: 0 }, uAppear: { value: 0 } },
+    vertexShader: butterflyVertex, fragmentShader: dofFragment,
+  });
+  allDofMaterials.push(mat);
+  const tint = [[0.05, 0.4, 1], [0.1, 0.55, 1], [0.35, 0.3, 1], [0.0, 0.6, 0.95]][i % 4];
+  const obj = new THREE.Points(butterflyGeometry(tint), mat);
+  obj.scale.setScalar(rr(0.7, 0.85));
+  obj.frustumCulled = false;
+  scene.add(obj);
+  butterflies.push({
+    obj, mat,
+    R: rr(3.0, 4.2), y: rr(-1.2, 2.2), speed: rr(0.28, 0.4) * (i % 2 ? 1 : -1),
+    phase: rand() * TAU, flapSpeed: rr(9, 13), enter: 5 + i * 1.2,
+    from: new V3(rr(-1, 1), rr(0.3, 1), rr(-1, 1)).normalize().multiplyScalar(14),
+  });
+}
+function butterflyPath(b, T, out) {
+  const k = T * b.speed + b.phase;
+  return out.set(
+    b.R * Math.cos(k) + 0.7 * Math.sin(2.3 * k),
+    b.y + 0.9 * Math.sin(1.7 * k + b.phase),
+    b.R * 0.85 * Math.sin(k) + 0.6 * Math.cos(1.9 * k));
+}
+
+/* ============ Hạt phát sáng (vệt bụi bướm + bụi nền) ============ */
+const glowMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uProj: { value: 1000 } },
+  vertexShader: /* glsl */`
+    uniform float uTime, uProj; attribute vec3 aColor; attribute float aSize, aRand;
+    varying vec3 vColor;
+    void main(){
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vColor = aColor * (0.65 + 0.35 * sin(uTime * 2.0 + aRand * 50.0));
+      gl_PointSize = aSize * uProj / max(-mv.z, 0.1);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: /* glsl */`
+    varying vec3 vColor;
+    void main(){
+      float d = length(gl_PointCoord - 0.5);
+      float a = exp(-d * d * 18.0);
+      if (a < 0.02) discard;
+      gl_FragColor = vec4(pow(vColor, vec3(2.2)) * a, 1.0);
+    }`,
+  blending: THREE.AdditiveBlending, depthWrite: false, transparent: true,
+});
+function glowPoints(n) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  g.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  g.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(n), 1));
+  const r = new Float32Array(n); for (let i = 0; i < n; i++) r[i] = rand();
+  g.setAttribute('aRand', new THREE.BufferAttribute(r, 1));
+  const pts = new THREE.Points(g, glowMat); pts.frustumCulled = false; scene.add(pts);
+  return g;
+}
+// bụi nền
+{
+  const g = glowPoints(1400);
+  const p = g.attributes.position.array, c = g.attributes.aColor.array, s = g.attributes.aSize.array;
+  for (let i = 0; i < 1400; i++) {
+    const v = new V3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize().multiplyScalar(rr(9, 30));
+    p.set([v.x, v.y, v.z], i * 3);
+    c.set(scale(rand() < 0.5 ? [1, 0.6, 0.85] : [0.6, 0.8, 1], rr(0.15, 0.45)), i * 3);
+    s[i] = rr(0.03, 0.08);
+  }
+}
+// vệt bụi sau cánh bướm
+const TRAIL_N = 2500;
+const trailGeo = glowPoints(TRAIL_N);
+const trail = Array.from({ length: TRAIL_N }, () => ({ p: new V3(), v: new V3(), life: 0, max: 1 }));
+let trailIdx = 0;
+function emit(pos) {
+  const t = trail[trailIdx]; trailIdx = (trailIdx + 1) % TRAIL_N;
+  t.p.copy(pos).add(new V3(rr(-0.08, 0.08), rr(-0.08, 0.08), rr(-0.08, 0.08)));
+  t.v.set(rr(-0.15, 0.15), rr(-0.25, 0.05), rr(-0.15, 0.15));
+  t.max = rr(1.0, 2.0); t.life = t.max;
+}
+function updateTrail(dt) {
+  const p = trailGeo.attributes.position.array, c = trailGeo.attributes.aColor.array, s = trailGeo.attributes.aSize.array;
+  for (let i = 0; i < TRAIL_N; i++) {
+    const t = trail[i];
+    if (t.life > 0) { t.life -= dt; t.p.addScaledVector(t.v, dt); }
+    const f = Math.max(0, t.life / t.max);
+    p[i * 3] = t.p.x; p[i * 3 + 1] = t.p.y; p[i * 3 + 2] = t.p.z;
+    c[i * 3] = 0.35 * f; c[i * 3 + 1] = 0.8 * f; c[i * 3 + 2] = 1.0 * f;
+    s[i] = 0.045 * f;
+  }
+  trailGeo.attributes.position.needsUpdate = trailGeo.attributes.aColor.needsUpdate = trailGeo.attributes.aSize.needsUpdate = true;
+}
+
+/* ============ ĐẠO DIỄN CAMERA: tổng thể → cận cảnh hoa → theo bướm ============ */
+const SEQ = ['closeup', 'overview', 'butterfly', 'high', 'closeup', 'butterfly', 'overview'];
+const dir = { shot: 'intro', until: 12, idx: 0, flower: 0, bfly: 0 };
+const desiredPos = new V3(), desiredTarget = new V3(0, 0.1, 0), tmp = new V3(), tmp2 = new V3();
+let rotSpeed = CONFIG.rotateSpeed, rotTarget = CONFIG.rotateSpeed, aperture = 0.03, apTarget = 0.03, focus = 13;
+let userUntil = -1, now = 0;
+controls.addEventListener('start', () => { userUntil = Infinity; });
+controls.addEventListener('end', () => { userUntil = now + 6; });
+
+const fitDist = d => d * Math.max(1, 0.75 / camera.aspect);
+function flowerWorld(f, outC, outN) {
+  outC.copy(f.c).applyMatrix4(bouquet.matrixWorld);
+  outN.copy(f.n).applyQuaternion(bouquet.quaternion);
+}
+function nextShot(T) {
+  dir.shot = SEQ[dir.idx++ % SEQ.length];
+  dir.until = T + (dir.shot === 'overview' || dir.shot === 'high' ? 8 : 7);
+  if (dir.shot === 'closeup') { // chọn bông hoa đang hướng về camera
+    const camDir = camera.position.clone().normalize();
+    const ranked = flowers.map((f, i) => { flowerWorld(f, tmp, tmp2); return [tmp2.dot(camDir), i]; }).sort((a, b) => b[0] - a[0]);
+    dir.flower = ranked[Math.floor(rand() * 3)][1];
+  }
+  if (dir.shot === 'butterfly') dir.bfly = (dir.bfly + 1) % butterflies.length;
+}
+function director(dt, T) {
+  if (T > dir.until) nextShot(T);
+  switch (dir.shot) {
+    case 'intro':
+      desiredPos.set(0, 0.4, fitDist(15 - 3.5 * smooth(0, 12, T))); desiredTarget.set(0, 0.1, 0);
+      rotTarget = CONFIG.rotateSpeed; apTarget = 0.03; break;
+    case 'overview':
+      desiredPos.set(0, 0.6, fitDist(11.5)); desiredTarget.set(0, 0.1, 0);
+      rotTarget = CONFIG.rotateSpeed; apTarget = 0.035; break;
+    case 'high':
+      desiredPos.set(0, 5, fitDist(8.5)); desiredTarget.set(0, 0.6, 0);
+      rotTarget = CONFIG.rotateSpeed * 1.3; apTarget = 0.04; break;
+    case 'closeup':
+      flowerWorld(flowers[dir.flower], tmp, tmp2);
+      desiredTarget.copy(tmp); desiredPos.copy(tmp).addScaledVector(tmp2, 2.4).add(new V3(0, 0.25, 0));
+      rotTarget = 0.05; apTarget = 0.05; break;
+    case 'butterfly': {
+      const bp = butterflies[dir.bfly].obj.position;
+      tmp.set(bp.x, 0, bp.z).normalize();
+      desiredTarget.copy(bp); desiredPos.copy(bp).addScaledVector(tmp, 2.3).add(new V3(0, 0.5, 0));
+      rotTarget = CONFIG.rotateSpeed; apTarget = 0.07; break;
+    }
+  }
+  if (now > userUntil) {
+    const kp = 1 - Math.exp(-dt * (dir.shot === 'butterfly' ? 2.0 : 0.9));
+    camera.position.lerp(desiredPos, kp);
+    controls.target.lerp(desiredTarget, 1 - Math.exp(-dt * 3));
+  } else { rotTarget = CONFIG.rotateSpeed; apTarget = 0.035; }
+  const want = camera.position.distanceTo(controls.target);
+  focus += (want - focus) * (1 - Math.exp(-dt * 3));
+  aperture += (apTarget - aperture) * (1 - Math.exp(-dt * 1.5));
+  rotSpeed += (rotTarget - rotSpeed) * (1 - Math.exp(-dt * 1.5));
+}
+
+/* ============ Vòng lặp ============ */
+const caption = document.getElementById('caption');
+const clock = new THREE.Clock();
+let t0 = 0;
+function restart() {
+  t0 = clock.elapsedTime; dir.shot = 'intro'; dir.until = 12; dir.idx = 0;
+  trail.forEach(t => t.life = 0); caption.style.opacity = 0; userUntil = -1;
+}
+renderer.domElement.addEventListener('dblclick', restart);
+
+function updateProj() {
+  const h = renderer.getDrawingBufferSize(new THREE.Vector2()).y;
+  const proj = h / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+  allDofMaterials.forEach(m => { m.uniforms.uProj.value = proj; m.uniforms.uPR.value = renderer.getPixelRatio(); });
+  glowMat.uniforms.uProj.value = proj;
+}
+updateProj();
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+  updateProj();
+});
+
+const bpos = new V3(), ahead = new V3();
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  now = clock.elapsedTime;
+  const T = now - t0;
+
+  bouquet.rotation.y += dt * rotSpeed;
+  bouquet.updateMatrixWorld();
+
+  for (const b of butterflies) {
+    const a = clamp((T - b.enter) / 3, 0, 1), ea = 1 - Math.pow(1 - a, 3);
+    butterflyPath(b, T, bpos).addScaledVector(b.from, 1 - ea);
+    butterflyPath(b, T + 0.05, ahead).addScaledVector(b.from, 1 - clamp((T + 0.05 - b.enter) / 3, 0, 1));
+    b.obj.position.copy(bpos);
+    b.obj.lookAt(ahead);
+    b.obj.rotateZ(Math.sin(T * 1.3 + b.phase) * 0.3);
+    b.mat.uniforms.uFlap.value = 0.35 + 0.85 * Math.sin(now * b.flapSpeed + b.phase);
+    b.mat.uniforms.uAppear.value = clamp((T - b.enter) / 2.5, 0, 1);
+    if (a > 0.3) { emit(bpos); emit(bpos); }
+  }
+  updateTrail(dt);
+
+  director(dt, T);
+  allDofMaterials.forEach(m => {
+    m.uniforms.uTime.value = T; m.uniforms.uFocus.value = focus; m.uniforms.uAperture.value = aperture;
+  });
+  glowMat.uniforms.uTime.value = T;
+  if (T > 11) caption.style.opacity = 1;
+
+  controls.update();
+  composer.render();
+}
+animate();
+</script>
+</body>
+</html>
